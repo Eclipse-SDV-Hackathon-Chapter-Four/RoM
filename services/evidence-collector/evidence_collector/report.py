@@ -18,7 +18,7 @@ body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;ma
 h1{font-size:22px}h2{font-size:17px;margin-top:28px}a{color:inherit}
 table{border-collapse:collapse;width:100%;margin:8px 0}th,td{border-bottom:1px solid var(--line);padding:6px 8px;
 text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
-.v{font-weight:700}.PASS{color:var(--pass)}.FAIL{color:var(--fail)}.INCONCLUSIVE{color:var(--inc)}
+.v{font-weight:700}.PASS{color:var(--pass)}.FAIL{color:var(--fail)}.INCONCLUSIVE{color:var(--inc)}.OBSERVED{color:var(--muted)}
 .muted{color:var(--muted)}.card{background:var(--card);border-radius:8px;padding:12px 16px;margin:8px 0}
 code{font:12px ui-monospace,monospace}.scroll{overflow-x:auto}
 """
@@ -45,10 +45,14 @@ def _page(title: str, body: str) -> str:
 
 
 def summary(records: List[dict]) -> dict:
-    """Pass rate, coverage (safety goal x verdict) and the slowest detection per goal."""
+    """Pass rate, coverage (safety goal x verdict) and the slowest detection per goal.
+
+    OBSERVED records (manual runs) judged nothing: they count in `total` and `verdicts` only, not in the pass rate,
+    the coverage or the detection times."""
     counts = Counter(r["verdict"] for r in records)
+    judged = [r for r in records if r["verdict"] != "OBSERVED"]
     coverage, slowest = defaultdict(Counter), {}
-    for r in records:
+    for r in judged:
         goals = [t["safety_goal"]["id"] for t in r.get("trace") or []] or ["(not traced)"]
         latencies = [f.get("latency_ms") for f in (r.get("detection") or {}).get("faults", [])]
         worst = max((v for v in latencies if v is not None), default=None)
@@ -57,7 +61,7 @@ def summary(records: List[dict]) -> dict:
             if worst is not None and worst > slowest.get(g, (-1,))[0]:
                 slowest[g] = (worst, r["record_id"])
     return {"total": len(records), "verdicts": dict(counts),
-            "pass_rate": round(counts["PASS"] / len(records), 3) if records else None,
+            "pass_rate": round(counts["PASS"] / len(judged), 3) if judged else None,
             "coverage": {g: dict(c) for g, c in sorted(coverage.items())},
             "slowest_detection": {g: {"latency_ms": v, "record_id": rid} for g, (v, rid) in sorted(slowest.items())}}
 
@@ -123,8 +127,27 @@ def report_html(records: List[dict], title: str = "Evidence report", link=None) 
     return _page(title, head + cov_table + rerun_table + table + details)
 
 
+def _snapshot_table(title: str, s: Optional[dict]) -> str:
+    """The OpenSOVD fault list at one moment; taken_at tells which DTCs were already there before the run."""
+    if not s:
+        return ""
+    head = f"<h3>{title} <span class=muted>taken {_ts(s.get('taken_at'))}</span></h3>"
+    if not s.get("ok"):
+        return head + f"<p>not available: {escape(str(s.get('error')))}</p>"
+    rows = "".join(f"<tr><td><code>{escape(str(f.get('code')))}</code></td><td>{escape(str(f.get('severity')))}</td>"
+                   f"<td>{escape(str((f.get('status') or {}).get('mask')))}</td>"
+                   f"<td>{escape(str(f.get('occurrence_counter')))}</td><td>{escape(str(f.get('first_occurrence')))}</td>"
+                   f"<td>{escape(str(f.get('last_occurrence')))}</td></tr>" for f in s.get("faults", []))
+    return (head + "<div class=scroll><table><tr><th>DTC</th><th>Severity</th><th>Status</th><th>Count</th>"
+            f"<th>First</th><th>Last</th></tr>{rows or '<tr><td colspan=6>no faults</td></tr>'}</table></div>")
+
+
 def record_body(r: dict) -> str:
     c, d, m = r.get("campaign") or {}, r.get("detection") or {}, r.get("mitigation") or {}
+    observe = bool(c.get("observe"))
+    expectation = (f"manual run, observed for {escape(str(c.get('duration_s')))} s, nothing injected, nothing judged,"
+                   if observe else
+                   f"expected {escape(str(c.get('expected_state')))} within {_ms(c.get('max_detect_ms'))},")
     trace = "".join(f"<tr><td>{escape(t['hazards'][0]['id'] if t['hazards'] else '–')}"
                     f"{(' +' + str(len(t['hazards']) - 1)) if len(t['hazards']) > 1 else ''}</td>"
                     f"<td>{escape(t['safety_goal']['id'])}: {escape(t['safety_goal']['description'])}</td>"
@@ -132,15 +155,16 @@ def record_body(r: dict) -> str:
                     for t in r.get("trace") or [])
     out = [f"<h2>{escape(r['record_id'])} {_verdict(r['verdict'])}</h2>",
            f"<div class=card>{escape(str(c.get('hazard')))}<br>{escape(str(c.get('safety_goal')))}<br>"
-           f"<span class=muted>expected {escape(str(c.get('expected_state')))} within {_ms(c.get('max_detect_ms'))}, "
+           f"<span class=muted>{expectation} "
            f"seed {escape(str(c.get('seed')))}, campaign {escape(str(c.get('status')))} · "
            f"guardian at injection: {escape(str(r.get('state_at_injection')))} · raw: "
            f"<code>{escape(r.get('raw_events', ''))}</code></span></div>"]
     if r.get("reasons"):
         out.append("<ul>" + "".join(f"<li class={escape(x['verdict'])}>{escape(x['text'])}</li>" for x in r["reasons"])
                    + "</ul>")
+    no_trace = "not applicable: a manual run proves no requirement" if observe else "not in the safety case"
     out.append("<h3>Trace</h3><div class=scroll><table><tr><th>Hazard</th><th>Safety goal</th><th>Requirement</th>"
-               f"</tr>{trace or '<tr><td colspan=3>not in the safety case</td></tr>'}</table></div>")
+               f"</tr>{trace or f'<tr><td colspan=3>{no_trace}</td></tr>'}</table></div>")
     det = "".join(f"<tr><td><code>{escape(f['code'])}</code></td><td>{_ts(f.get('at'))}</td><td>{_ms(f.get('latency_ms'))}</td>"
                   f"<td><code>{escape(str(f.get('msg_id') or '–'))}</code></td><td>{_ts(f.get('cleared_at'))}</td></tr>"
                   for f in d.get("faults", []))
@@ -157,6 +181,8 @@ def record_body(r: dict) -> str:
                    f"<td>{escape(str(x.get('error') or x.get('note') or ''))}</td></tr>" for x in r.get("diagnostics", []))
     out.append("<h3>Diagnostics (OpenSOVD)</h3><div class=scroll><table><tr><th>DTC</th><th>Visible</th><th>Confirmed</th>"
                f"<th>run_id</th><th>Visible after</th><th>Note</th></tr>{diag}</table></div>")
+    out.append(_snapshot_table("OpenSOVD faults before the run", r.get("diagnostics_before")))
+    out.append(_snapshot_table("OpenSOVD faults after the run", r.get("diagnostics_after")))
     timeline = sorted([(i["ts_ms"], "injected" if not i.get("failed") else "inject failed",
                         f"{i.get('target')} {i.get('type')} {i.get('cells') or ''}") for i in r.get("injected", [])]
                       + [(f["ts_ms"], f["stage"], f"{f['code']} ({f.get('reason')})") for f in r.get("fault_events", [])]

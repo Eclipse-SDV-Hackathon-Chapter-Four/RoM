@@ -17,28 +17,62 @@
     faults:
       - {at_s: 10, duration_s: 40, target: simulator, type: drift, cell: 1, params: {rate_c_per_s: 0.8}}
 
+An observe campaign (manual test run) injects nothing: it tags the run, records for duration_s and lets the evidence
+collector write an OBSERVED record. It judges nothing, so it takes no expected_* / max_detect_ms / faults:
+
+    run_id: board-observe-01
+    observe: true
+    source: board                       # optional; board = do not reset the simulator (the AZ3166 feeds the stack)
+    duration_s: 300                     # required: the recording window
+    hazard / safety_goal                # optional free text
+
 `target: simulator` faults (signal and source) go to the simulator API, `target: publisher` faults (transport) to
 the vss-uprotocol-client API, `target: dfm` faults (diagnostics: write_delay, drop_write) to the DFM bridge API. duration_s on a fault is optional: without it the fault lasts until the campaign ends.
 Fault parameters are checked by the services when the fault is injected.
+
+`target: board` faults are held by an operator on the physical AZ3166 (the board is the sensor): the runner prints a
+countdown, then "HOLD <button>", and logs fault_injected at that moment; at the end it prints "RELEASE" and logs
+fault_cleared. They are judged like every other fault. The types are the button gestures: stuck (A), dropout (B), ramp (A+B).
+With the board as cell 1 (`make hw`) the simulator only owns cells 2-4: give the campaign the usual calm `baseline`,
+otherwise the default wave (30-69 °C) moves the guardian by itself. A board fault starts at BOARD_PREPARE_S or later so
+the countdown fits.
+
+    baseline: {min_c: 25, max_c: 32, period_s: 120}
+    faults:
+      - {at_s: 5, duration_s: 20, target: board, type: stuck}
 """
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import yaml
 
 from rom_common.contracts import FAULT_CODES, STATES
 
 CAMPAIGN_DIR = Path(__file__).parent / "campaigns"
+MANUAL_DIR = CAMPAIGN_DIR / "manual"   # observe campaigns: not part of `list`, `campaigns-all` or CI; name them manual/<name>
+HARDWARE_DIR = CAMPAIGN_DIR / "hardware"   # judged campaigns with an operator and the board: same exclusions; hardware/<name>
 EXPECTED_STATES = STATES + ("MITIGATING",)  # the guardian's internal state; the display shows it as CRITICAL
 FAULT_TYPES = {
     "simulator": ("stuck", "spike", "drift", "out_of_range", "dropout", "replay_interruption", "heartbeat_loss"),
     "publisher": ("drop", "reorder", "duplicate", "delay", "databroker_down"),
     "dfm": ("write_delay", "drop_write"),
+    "board": ("stuck", "dropout", "ramp"),
 }
+# what the operator does on the board per fault type: (buttons, effect), see MXChip/AZ3166/app/mqtt/fault_inject.h
+BOARD_FAULTS: Dict[str, Tuple[str, str]] = {
+    "stuck": ("A", "value and counter frozen"),
+    "dropout": ("B", "no telemetry, MQTT stays connected"),
+    "ramp": ("A+B", "temperature ramps up to 160 °C"),
+}
+BOARD_PREPARE_S = 3.0   # countdown before a board fault: it may not start earlier than this
 VERDICTS = ("PASS", "FAIL", "INCONCLUSIVE")
 NO_CELL_TYPES = ("replay_interruption", "heartbeat_loss")   # whole-source simulator faults
 DEFAULT_SETTLE_S = 10.0
+SOURCES = ("simulator", "board")
+# keys that only make sense when something is injected and judged
+JUDGED_KEYS = ("faults", "expected_state", "expected_faults", "tolerated_faults", "max_detect_ms", "expected_verdict",
+               "settle_s")
 
 
 class CampaignError(ValueError):
@@ -73,7 +107,7 @@ class Campaign:
     seed: int
     hazard: str
     safety_goal: str
-    expected_state: str
+    expected_state: Optional[str]    # None in an observe campaign
     max_detect_ms: int
     duration_s: float
     faults: List[FaultStep]
@@ -81,9 +115,12 @@ class Campaign:
     expected_faults: List[str] = field(default_factory=list)
     expected_verdict: str = "PASS"
     tolerated_faults: List[str] = field(default_factory=list)
+    observe: bool = False
+    source: str = "simulator"
 
     def targets(self) -> set:
-        return {f.target for f in self.faults}
+        """Services the runner must reach (the board is an operator, not a service)."""
+        return {f.target for f in self.faults if f.target != "board"}
 
 
 def _number(value, where: str, minimum: float, allow_equal: bool = True) -> float:
@@ -137,8 +174,8 @@ def _fault(index: int, raw) -> FaultStep:
     if "cell" in raw and "cells" in raw:
         raise CampaignError(f"{where}: use cell or cells, not both")
     cells = raw.get("cells", [raw["cell"]] if "cell" in raw else [])
-    if target == "publisher" and cells:
-        raise CampaignError(f"{where}: transport faults hit the whole stream, they take no cell")
+    if target in ("publisher", "board") and cells:
+        raise CampaignError(f"{where}: {'transport faults hit the whole stream' if target == 'publisher' else 'the board is the sensor'}, they take no cell")
     if raw["type"] in NO_CELL_TYPES and cells:
         raise CampaignError(f"{where}: {raw['type']} affects the whole source, it takes no cell")
     if not isinstance(cells, list) or not all(isinstance(c, int) and not isinstance(c, bool) and 1 <= c <= 4 for c in cells):
@@ -146,18 +183,53 @@ def _fault(index: int, raw) -> FaultStep:
     params = raw.get("params", {})
     if not isinstance(params, dict):
         raise CampaignError(f"{where}.params must be a mapping")
+    if target == "board" and params:
+        raise CampaignError(f"{where}: board faults take no params (the gesture fixes the fault)")
+    at_s = _number(raw.get("at_s"), f"{where}.at_s", 0)
+    if target == "board" and at_s < BOARD_PREPARE_S:
+        raise CampaignError(f"{where}.at_s must be at least {BOARD_PREPARE_S:g} (countdown for the operator)")
     duration = raw.get("duration_s")
-    return FaultStep(index, _number(raw.get("at_s"), f"{where}.at_s", 0), target, raw["type"], sorted(set(cells)),
+    return FaultStep(index, at_s, target, raw["type"], sorted(set(cells)),
                      params, None if duration is None else _number(duration, f"{where}.duration_s", 0, False))
+
+
+def _observe(data: dict) -> "Campaign":
+    """An observe campaign: record for duration_s, inject nothing, judge nothing."""
+    judged = [k for k in JUDGED_KEYS if k in data]
+    if judged:
+        raise CampaignError(f"an observe campaign injects and judges nothing: remove {', '.join(judged)}")
+    if "duration_s" not in data:
+        raise CampaignError("an observe campaign needs duration_s (the recording window)")
+    source = data.get("source", "simulator")
+    if source not in SOURCES:
+        raise CampaignError(f"source must be one of {', '.join(SOURCES)}")
+    baseline = _baseline(data.get("baseline"))
+    if baseline and source == "board":
+        raise CampaignError("baseline drives the simulator: it does not apply to source: board")
+    seed = data.get("seed", 0)
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise CampaignError("seed must be an integer")
+    text = {k: data.get(k, "") for k in ("hazard", "safety_goal")}
+    if not all(isinstance(v, str) for v in text.values()):
+        raise CampaignError("hazard and safety_goal must be text")
+    return Campaign(_text(data, "run_id"), seed, text["hazard"].strip(), text["safety_goal"].strip(), None, 0,
+                    _number(data["duration_s"], "duration_s", 0, False), [], baseline, observe=True, source=source)
 
 
 def parse(data) -> Campaign:
     if not isinstance(data, dict):
         raise CampaignError("a campaign is a YAML mapping")
     known = {"run_id", "seed", "hazard", "safety_goal", "expected_state", "expected_faults", "tolerated_faults", "max_detect_ms",
-             "expected_verdict", "duration_s", "settle_s", "baseline", "faults"}
+             "expected_verdict", "duration_s", "settle_s", "baseline", "faults", "observe", "source"}
     if set(data) - known:
         raise CampaignError(f"unknown keys {', '.join(sorted(set(data) - known))}")
+    observe = data.get("observe", False)
+    if not isinstance(observe, bool):
+        raise CampaignError("observe must be true or false")
+    if observe:
+        return _observe(data)
+    if "source" in data:
+        raise CampaignError("source is only for observe campaigns")
     if data.get("expected_verdict", "PASS") not in VERDICTS:
         raise CampaignError(f"expected_verdict must be one of {', '.join(VERDICTS)}")
     if data.get("expected_state") not in EXPECTED_STATES:
@@ -183,7 +255,8 @@ def parse(data) -> Campaign:
 
 
 def resolve(name_or_path: str) -> Path:
-    """A path, or the name of a bundled campaign (thermal_runaway or thermal_runaway.yaml)."""
+    """A path, or the name of a bundled campaign (thermal_runaway or thermal_runaway.yaml; manual/<name> for observe,
+    hardware/<name> for the operator campaigns with the board)."""
     path = Path(name_or_path)
     if path.is_file():
         return path
@@ -193,7 +266,12 @@ def resolve(name_or_path: str) -> Path:
     raise CampaignError(f"no campaign file {name_or_path!r} (bundled: {', '.join(bundled_names()) or 'none'})")
 
 
-def bundled_names() -> List[str]:
+def bundled_names(manual: bool = False, hardware: bool = False) -> List[str]:
+    """Bundled campaigns; manual=True lists the observe campaigns instead (manual/<name>), hardware=True the
+    operator campaigns with the board (hardware/<name>)."""
+    for flag, folder in ((manual, MANUAL_DIR), (hardware, HARDWARE_DIR)):
+        if flag:
+            return sorted(f"{folder.name}/{p.stem}" for p in folder.glob("*.yaml"))
     return sorted(p.stem for p in CAMPAIGN_DIR.glob("*.yaml"))
 
 
